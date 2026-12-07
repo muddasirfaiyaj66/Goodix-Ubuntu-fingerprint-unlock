@@ -1,0 +1,487 @@
+#!/usr/bin/env bash
+# fingerprint-setup — guided, safety-first fingerprint unlock for Ubuntu on
+# laptops with the Goodix 27c6:5503 sensor (firmware 10062 / 10063).
+#
+# It wraps the community driver github.com/RubarMo/goodix-5503-10062-linux
+# (based on github.com/Duro02/goodix-5503-linux, LGPL-2.1) and adds:
+#   * hardware + firmware checks before anything is installed
+#   * a pinned driver commit, pinned/hashed Python deps, hash-pinned Lenovo blobs
+#   * builds as your user; sudo is used only for specific, announced steps
+#   * Ubuntu-native PAM setup (pam-auth-update) — your password always works
+#   * one-command status / enroll / verify / uninstall
+#
+# Usage: fingerprint-setup [install|status|enroll|verify|list|delete|pam|uninstall|help]
+
+set -euo pipefail
+umask 077
+
+# ----------------------------------------------------------------------------
+# Pinned inputs (change only after reviewing the new upstream code)
+# ----------------------------------------------------------------------------
+readonly TOOL_VERSION="1.0.0"
+readonly DRIVER_REPO="https://github.com/RubarMo/goodix-5503-10062-linux.git"
+readonly DRIVER_COMMIT="7cbb3b5be50c92778fe7bb72505fede417274a9f"
+readonly DEB_PACKAGE="libfprint-goodix5503"
+readonly USB_ID="27c6:5503"
+readonly SUPPORTED_FIRMWARE="GF3208_RTSEC_APP_10062 GF3258_RTSEC_APP_10062 GF3208_RTSEC_APP_10063 GF3258_RTSEC_APP_10063"
+readonly SUPPORTED_IAP="MILAN_RTSEC_IAP_10027"
+readonly HOST_PSK="/var/lib/fprint/goodix5503/psk.bin"
+readonly FINGERS="left-thumb left-index-finger left-middle-finger left-ring-finger left-little-finger right-thumb right-index-finger right-middle-finger right-ring-finger right-little-finger"
+
+# Build + runtime dependencies (Ubuntu 24.04 package names)
+readonly APT_DEPS=(
+  build-essential git patch meson ninja-build pkg-config udev dpkg-dev
+  gobject-introspection libgirepository1.0-dev libglib2.0-dev libcairo2-dev
+  libopencv-dev libgudev-1.0-dev libgusb-dev libssl-dev libpixman-1-dev
+  python3 python3-venv python3-gi fprintd libpam-fprintd curl innoextract
+  libnotify-bin usbutils
+)
+
+# Python deps for the pairing tool, pinned by version AND sha256
+readonly PY_REQUIREMENTS="pyusb==1.3.1 --hash=sha256:bf9b754557af4717fe80c2b07cc2b923a9151f5c08d17bdb5345dac09d6a0430
+unicorn==2.1.4 --hash=sha256:9d6e6dea140560de4ebd8446661f7ef84a357d428c14a3ef09dacd306ec8c239"
+
+readonly STATE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/fingerprint-setup"
+readonly DRIVER_DIR="$STATE_DIR/driver"
+readonly VENV_DIR="$STATE_DIR/venv"
+readonly LOG_FILE="$STATE_DIR/install.log"
+readonly BIN_LINK="$HOME/.local/bin/fingerprint-setup"
+readonly GUI_LINK="$HOME/.local/bin/fingerprint-gui"
+readonly DESKTOP_FILE="$HOME/.local/share/applications/fingerprint-setup.desktop"
+
+# ----------------------------------------------------------------------------
+# UI helpers
+# ----------------------------------------------------------------------------
+if [[ -t 1 ]]; then
+  B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; C=$'\e[36m'; N=$'\e[0m'
+else
+  B=""; G=""; Y=""; R=""; C=""; N=""
+fi
+step_no=0
+step()  { step_no=$((step_no + 1)); printf '\n%s[%d] %s%s\n' "$B$C" "$step_no" "$*" "$N"; }
+info()  { printf '    %s\n' "$*"; }
+ok()    { printf '    %s✔ %s%s\n' "$G" "$*" "$N"; }
+warn()  { printf '    %s! %s%s\n' "$Y" "$*" "$N"; }
+die()   { printf '\n%s✘ %s%s\n' "$R" "$*" "$N" >&2; exit 1; }
+confirm() {  # confirm "question" [default y|n]
+  local q=$1 def=${2:-n} ans hint="[y/N]"
+  [[ $def == y ]] && hint="[Y/n]"
+  read -r -p "    $q $hint " ans || true
+  ans=${ans:-$def}
+  [[ $ans =~ ^[Yy] ]]
+}
+run_logged() {  # run a long command, keep full output in the log
+  printf '\n### %s\n' "$*" >>"$LOG_FILE"
+  if ! "$@" >>"$LOG_FILE" 2>&1; then
+    tail -n 25 "$LOG_FILE" >&2
+    die "Command failed: $*  (full log: $LOG_FILE)"
+  fi
+}
+sudo_note() { info "${Y}sudo:${N} $*"; }
+
+# ----------------------------------------------------------------------------
+# Checks
+# ----------------------------------------------------------------------------
+require_not_root() {
+  [[ $EUID -ne 0 ]] || die "Run fingerprint-setup as your normal user (no sudo). It asks for sudo only when needed."
+}
+require_platform() {
+  [[ $(uname -m) == x86_64 ]] || die "Only x86_64 is supported."
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  case "${ID:-}:${ID_LIKE:-}" in
+    ubuntu:*|*:*ubuntu*|debian:*|*:*debian*) ;;
+    *) die "This tool supports Ubuntu/Debian-based systems (found: ${PRETTY_NAME:-unknown})." ;;
+  esac
+  ok "System: ${PRETTY_NAME}"
+}
+require_sensor() {
+  command -v lsusb >/dev/null || die "lsusb missing (sudo apt install usbutils)."
+  lsusb -d "$USB_ID" >/dev/null 2>&1 \
+    || die "Goodix $USB_ID fingerprint sensor not found. This tool supports only that sensor."
+  ok "Sensor found: $(lsusb -d "$USB_ID" | sed 's/^.*ID //')"
+}
+pkg_installed() { [[ $(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true) == "install ok installed" ]]; }
+pam_enabled()   { grep -q 'pam_fprintd\.so' /etc/pam.d/common-auth 2>/dev/null; }
+fprintd_out()   { fprintd-list "$USER" 2>&1 || true; }
+no_device()     { [[ $(fprintd_out) == *"No devices available"* ]]; }
+enrolled_fingers() {
+  fprintd_out | sed -n 's/^ *- *#[0-9]*: *//p'
+}
+paired_state() {  # prints yes / no / unknown (key dir is root-only)
+  if sudo -n test -s "$HOST_PSK" 2>/dev/null; then echo yes
+  elif sudo -n true 2>/dev/null; then echo no
+  else echo unknown; fi
+}
+
+# ----------------------------------------------------------------------------
+# Building blocks
+# ----------------------------------------------------------------------------
+init_state() {
+  mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR"
+  : >>"$LOG_FILE"; chmod 600 "$LOG_FILE"
+}
+
+install_apt_deps() {
+  local missing=()
+  for p in "${APT_DEPS[@]}"; do pkg_installed "$p" || missing+=("$p"); done
+  # fprintd/libpam-fprintd may already be satisfied through our package
+  if ((${#missing[@]} == 0)); then ok "All required packages already installed"; return; fi
+  info "Missing packages: ${missing[*]}"
+  sudo_note "apt-get install (official Ubuntu repositories only)"
+  sudo apt-get update -qq
+  sudo apt-get install -y --no-install-recommends "${missing[@]}"
+  ok "Packages installed"
+}
+
+fetch_driver() {
+  if [[ -d $DRIVER_DIR/.git ]] && [[ $(git -C "$DRIVER_DIR" rev-parse HEAD 2>/dev/null) == "$DRIVER_COMMIT" ]]; then
+    ok "Driver source already at pinned commit ${DRIVER_COMMIT:0:12}"
+  else
+    info "Downloading driver source (pinned commit ${DRIVER_COMMIT:0:12})…"
+    rm -rf -- "$DRIVER_DIR"; mkdir -p "$DRIVER_DIR"
+    # umask 022 so packaged files get normal system permissions (the parent
+    # state dir stays 0700, so the tree is still private to you).
+    ( umask 022
+      git -C "$DRIVER_DIR" init -q
+      git -C "$DRIVER_DIR" remote add origin "$DRIVER_REPO"
+      run_logged git -C "$DRIVER_DIR" fetch --depth 1 origin "$DRIVER_COMMIT"
+      git -C "$DRIVER_DIR" checkout -q --detach FETCH_HEAD )
+  fi
+  # Integrity: exact commit (git content-addressed) and no local modifications.
+  [[ $(git -C "$DRIVER_DIR" rev-parse HEAD) == "$DRIVER_COMMIT" ]] || die "Driver commit mismatch — refusing to continue."
+  [[ -z $(git -C "$DRIVER_DIR" status --porcelain --untracked-files=no) ]] || die "Driver source was modified locally — refusing to continue."
+  ok "Driver source verified"
+}
+
+setup_venv() {
+  if [[ ! -x $VENV_DIR/bin/python ]]; then
+    python3 -m venv "$VENV_DIR"
+  fi
+  local req="$STATE_DIR/requirements.txt"
+  printf '%s\n' "$PY_REQUIREMENTS" >"$req"
+  run_logged "$VENV_DIR/bin/pip" install --quiet --no-deps --require-hashes -r "$req"
+  # Make the pairing/probe modules importable from the venv (works under sudo,
+  # which strips PYTHONPATH) without running any build backend.
+  local site
+  site=$("$VENV_DIR/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
+  printf '%s\n' "$DRIVER_DIR/src" >"$site/goodix5503-src.pth"
+  "$VENV_DIR/bin/python" -c 'import goodix5503.probe, goodix5503.setup, usb, unicorn' \
+    || die "Python helper environment is broken."
+  ok "Pairing helper ready (pinned + hash-verified Python deps)"
+}
+
+probe_firmware() {
+  info "Reading firmware version (read-only query)…"
+  sudo_note "read-only sensor probe (fprintd is paused for a moment)"
+  local out was_active=0
+  systemctl is-active --quiet fprintd && was_active=1
+  sudo systemctl stop fprintd.service 2>/dev/null || true
+  set +e
+  out=$(sudo "$VENV_DIR/bin/python" -B -W ignore::RuntimeWarning -m goodix5503.probe 2>>"$LOG_FILE")
+  local rc=$?
+  set -e
+  ((was_active)) && sudo systemctl start fprintd.service 2>/dev/null || true
+  ((rc == 0)) || die "Sensor probe failed (see $LOG_FILE). Try a full shutdown + power on, then rerun."
+  local fw iap
+  printf '%s' "$out" >"$STATE_DIR/probe.json"
+  fw=$(python3 -c 'import sys,json; print(json.load(open(sys.argv[1])).get("firmware",""))' "$STATE_DIR/probe.json")
+  iap=$(python3 -c 'import sys,json; print(json.load(open(sys.argv[1])).get("iap",""))' "$STATE_DIR/probe.json")
+  info "Firmware: $fw   IAP: $iap"
+  [[ " $SUPPORTED_FIRMWARE " == *" $fw "* && $iap == "$SUPPORTED_IAP" ]] \
+    || die "This firmware/IAP combination is not supported by the driver. Nothing was changed."
+  ok "Firmware is supported"
+}
+
+build_and_install_driver() {
+  local version want="1:1.94.100-45"
+  version=$(dpkg-query -W -f='${Version}' "$DEB_PACKAGE" 2>/dev/null || true)
+  if [[ $version == "$want" ]]; then ok "Driver package already installed ($version)"; return; fi
+
+  local deb
+  deb=$(ls "$DRIVER_DIR"/.tools/packages/${DEB_PACKAGE}_*_amd64.deb 2>/dev/null | head -n1 || true)
+  if [[ -z $deb ]]; then
+    info "Building the driver as your user (takes ~2–5 minutes)…"
+    ( umask 022; cd "$DRIVER_DIR" && run_logged bash packaging/debian/build-deb.sh )
+    deb=$(ls "$DRIVER_DIR"/.tools/packages/${DEB_PACKAGE}_*_amd64.deb | head -n1)
+  fi
+  ok "Built $(basename "$deb")"
+
+  info "Installing driver package. It replaces Ubuntu's libfprint-2-2 (reversible with 'fingerprint-setup uninstall')."
+  sudo_note "apt install ./$(basename "$deb")"
+  # Copy to a root-readable temp location so apt's sandbox user can read it.
+  local tmpdeb; tmpdeb=$(mktemp --tmpdir --suffix=.deb fingerprint-setup.XXXXXX)
+  cp -- "$deb" "$tmpdeb"; chmod 644 "$tmpdeb"
+  sudo apt-get install -y "$tmpdeb"
+  rm -f -- "$tmpdeb"
+  sudo systemctl daemon-reload
+  sudo systemctl restart fprintd.service
+  sleep 2
+  if no_device; then
+    die "fprintd still sees no device after install. See: journalctl -u fprintd -b"
+  fi
+  ok "fprintd now detects the sensor"
+}
+
+pair_sensor() {
+  # Read-only check first (inside goodix-5503-setup). It only writes after an
+  # explicit typed confirmation.
+  if sudo test -s "$HOST_PSK"; then
+    info "A host pairing key exists; verifying it matches the sensor…"
+  else
+    cat <<EOF
+
+    ${B}One-time pairing${N}
+    The sensor encrypts every fingerprint image with a 32-byte key. Linux and
+    the sensor must share that key, so a NEW random key is written to the
+    sensor once. Firmware is NOT modified.
+      • Windows Hello fingerprint on this laptop (if you dual-boot) will stop
+        working until you re-enroll in Windows.
+      • The key is stored root-only (0600) at $HOST_PSK.
+      • Official Lenovo driver files are downloaded (SHA-256 verified) only to
+        compute the key encoding locally; nothing is sent anywhere.
+EOF
+    confirm "Continue with pairing?" n || die "Pairing cancelled. Nothing was written to the sensor."
+    if [[ ! -d $DRIVER_DIR/artifacts/windows-driver/extracted/win11 ]]; then
+      info "Downloading + verifying official Lenovo driver package…"
+      ( cd "$DRIVER_DIR" && run_logged bash scripts/download-windows-drivers.sh \
+                         && run_logged bash scripts/extract-windows-drivers.sh )
+      ok "Lenovo driver verified and extracted"
+    fi
+    info "The pairing tool will now ask you to type: ${B}REPLACE WINDOWS PAIRING${N}"
+  fi
+  sudo -v
+  # Output goes to the terminal (the tool prompts for confirmation) and a file.
+  local out; out=$(mktemp "$STATE_DIR/pairing.XXXXXX")
+  if ! ( cd "$DRIVER_DIR" && PYTHONUNBUFFERED=1 "$VENV_DIR/bin/python" -B -W ignore::RuntimeWarning -m goodix5503.setup ) | tee "$out"; then
+    cat "$out" >>"$LOG_FILE"; rm -f -- "$out"
+    die "Pairing failed. Nothing is retried automatically. Rerun 'fingerprint-setup' to resume safely."
+  fi
+  cat "$out" >>"$LOG_FILE"
+  grep -q '"pairing": "matched"' "$out" || { rm -f -- "$out"; die "Pairing did not verify. See $LOG_FILE"; }
+  rm -f -- "$out"
+  ok "Sensor and computer are paired"
+}
+
+enable_pam() {
+  if pam_enabled; then ok "Fingerprint authentication already enabled in PAM"; return; fi
+  info "Enabling Ubuntu's 'Fingerprint authentication' profile (lock screen, login, sudo, admin prompts)."
+  info "Your password keeps working: after a failed/timeout scan you are asked for it."
+  sudo_note "pam-auth-update --enable fprintd"
+  sudo pam-auth-update --package --enable fprintd
+  pam_enabled && ok "Fingerprint authentication enabled" || die "Could not enable the PAM profile."
+}
+
+choose_finger() {
+  local def=right-index-finger ans
+  printf '    Fingers: %s\n' "$FINGERS" >&2
+  read -r -p "    Which finger? [$def] " ans || true
+  ans=${ans:-$def}
+  [[ " $FINGERS " == *" $ans "* ]] || die "Unknown finger name: $ans"
+  printf '%s' "$ans"
+}
+
+enroll_finger() {
+  local finger=${1:-}
+  if [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] && [[ -x $(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/fingerprint-gui ]]; then
+    local gui; gui="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/fingerprint-gui"
+    info "Opening Fingerprint Setup GUI…"
+    if [[ -n $finger ]]; then exec "$gui" --enroll "$finger"; else exec "$gui"; fi
+  fi
+  [[ -n $finger ]] || finger=$(choose_finger)
+  [[ " $FINGERS " == *" $finger "* ]] || die "Unknown finger name: $finger"
+  local replace=()
+  if enrolled_fingers | grep -qx "$finger"; then
+    confirm "$finger is already enrolled. Replace it?" n || { info "Kept existing $finger."; return; }
+    replace=(--replace)
+  fi
+  cat <<EOF
+
+    ${B}Enrollment tips${N} (about 49 presses, 3–5 minutes):
+      • Use the same finger every time; touch with your normal unlock pressure.
+      • Lift your finger completely and wait for each "ready" prompt.
+      • Vary the position slightly (center, tip, left/right edges).
+EOF
+  read -r -p "    Press Enter to start…" _ || true
+  # Ubuntu 24.04's GLib 2.80 exposes GLib.unix_signal_add rather than
+  # GLibUnix.signal_add, so run a patched local copy when needed.
+  local enroll_bin=goodix5503-enroll
+  if ! python3 -c 'import gi; gi.require_version("GLibUnix","2.0"); from gi.repository import GLibUnix; assert hasattr(GLibUnix,"signal_add")' 2>/dev/null; then
+    mkdir -p "$STATE_DIR"
+    sed 's/GLibUnix\.signal_add(/GLib.unix_signal_add(/g' /usr/bin/goodix5503-enroll >"$STATE_DIR/goodix_enroll.py"
+    chmod 0755 "$STATE_DIR/goodix_enroll.py"
+    enroll_bin="$STATE_DIR/goodix_enroll.py"
+  fi
+  "$enroll_bin" --finger "$finger" "${replace[@]}" --no-notify \
+    || die "Enrollment did not complete. Just run: fingerprint-setup enroll $finger"
+  ok "Enrolled $finger"
+}
+
+verify_finger() {
+  info "Touch the sensor with an enrolled finger…"
+  if fprintd-verify "$USER"; then ok "Fingerprint matched"; else warn "No match — try again, or re-enroll."; fi
+}
+
+install_self() {
+  mkdir -p "$(dirname "$BIN_LINK")" "$(dirname "$DESKTOP_FILE")"
+  local self gui_src
+  self=$(readlink -f "${BASH_SOURCE[0]}")
+  gui_src="$(dirname "$self")/fingerprint-gui"
+  if [[ $self != "$(readlink -f "$BIN_LINK" 2>/dev/null)" ]]; then
+    install -m 0755 "$self" "$BIN_LINK"
+  fi
+  if [[ -f $gui_src ]] && [[ $gui_src != "$(readlink -f "$GUI_LINK" 2>/dev/null)" ]]; then
+    install -m 0755 "$gui_src" "$GUI_LINK"
+  fi
+  cat >"$DESKTOP_FILE" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Fingerprint Setup
+Comment=Manage Goodix fingerprint unlock on Ubuntu
+Exec=$GUI_LINK
+Icon=auth-fingerprint
+Terminal=false
+Categories=Settings;System;
+EOF
+  ok "Command + app launcher installed (Fingerprint Setup)"
+}
+
+# ----------------------------------------------------------------------------
+# Commands
+# ----------------------------------------------------------------------------
+cmd_install() {
+  require_not_root
+  printf '%sfingerprint-setup %s%s — Goodix %s on Ubuntu\n' "$B" "$TOOL_VERSION" "$N" "$USB_ID"
+  info "Safe to re-run at any time: finished steps are detected and skipped."
+  init_state
+  step "Checking your laptop";               require_platform; require_sensor
+  sudo -v || die "sudo is required for system steps."
+  step "Installing required Ubuntu packages"; install_apt_deps
+  step "Getting the driver source";          fetch_driver
+  step "Preparing pairing helper";           setup_venv
+  step "Checking sensor firmware";           probe_firmware
+  step "Building + installing the driver";   build_and_install_driver
+  step "Pairing sensor with this computer";  pair_sensor
+  step "Enabling fingerprint unlock";         enable_pam
+  step "Finishing";                           install_self
+  if [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then
+    step "Opening Fingerprint Setup GUI"
+    "$GUI_LINK"
+    return
+  fi
+  step "Enrolling your fingerprint"
+  if [[ -n $(enrolled_fingers) ]]; then
+    ok "Already enrolled: $(enrolled_fingers | tr '\n' ' ')"
+    confirm "Enroll another finger?" n && enroll_finger
+  else
+    enroll_finger
+  fi
+  step "Testing";                             verify_finger
+  step "Finishing";                           install_self
+  printf '\n%s✔ Done!%s Lock your screen (Super+L) and touch the sensor to unlock.\n' "$G$B" "$N"
+  info "Manage later with: fingerprint-setup status | enroll | verify | uninstall"
+  info "Note: at the first login after boot, type your password once — this unlocks"
+  info "your keyring (fingerprints cannot decrypt it). Fingerprint works after that."
+}
+
+cmd_status() {
+  local s
+  printf '%sfingerprint-setup status%s\n' "$B" "$N"
+  lsusb -d "$USB_ID" >/dev/null 2>&1 && ok "Sensor $USB_ID present" || warn "Sensor $USB_ID not found"
+  s=$(dpkg-query -W -f='${Version}' "$DEB_PACKAGE" 2>/dev/null || true)
+  [[ -n $s ]] && ok "Driver package $DEB_PACKAGE $s" || warn "Driver package not installed"
+  systemctl is-active --quiet fprintd && ok "fprintd running" || warn "fprintd not running"
+  if no_device; then warn "fprintd sees no device"
+  else ok "fprintd sees the sensor"; fi
+  case $(paired_state) in
+    yes) ok "Host pairing key present" ;;
+    no)  warn "Not paired yet" ;;
+    *)   info "Pairing: unknown (run 'sudo -v' first to check)" ;;
+  esac
+  pam_enabled && ok "Fingerprint auth enabled (PAM)" || warn "Fingerprint auth disabled (PAM)"
+  s=$(enrolled_fingers | tr '\n' ' ')
+  [[ -n $s ]] && ok "Enrolled: $s" || warn "No fingers enrolled"
+}
+
+cmd_delete() {
+  local finger=${1:-}
+  if [[ -z $finger ]]; then
+    printf '    Enrolled: %s\n' "$(enrolled_fingers | tr '\n' ' ')"
+    read -r -p "    Finger to delete (or 'all'): " finger || true
+  fi
+  if [[ $finger == all ]]; then
+    confirm "Delete ALL your enrolled fingerprints?" n && fprintd-delete "$USER" && ok "All deleted"
+  else
+    [[ " $FINGERS " == *" $finger "* ]] || die "Unknown finger name: $finger"
+    fprintd-delete "$USER" -f "$finger" && ok "Deleted $finger"
+  fi
+}
+
+cmd_pam() {
+  case "${1:-}" in
+    on)  enable_pam ;;
+    off) sudo_note "pam-auth-update --disable fprintd"
+         sudo pam-auth-update --package --disable fprintd; ok "Fingerprint authentication disabled (password only)" ;;
+    *)   die "Usage: fingerprint-setup pam on|off" ;;
+  esac
+}
+
+cmd_uninstall() {
+  require_not_root
+  printf '%sUninstall fingerprint unlock%s\n' "$B" "$N"
+  confirm "Disable fingerprint login and restore Ubuntu's stock driver?" n || exit 0
+  if pam_enabled; then sudo pam-auth-update --package --disable fprintd; ok "PAM fingerprint profile disabled"; fi
+  if [[ -n $(enrolled_fingers 2>/dev/null) ]] && confirm "Delete your enrolled fingerprint templates?" y; then
+    fprintd-delete "$USER" >/dev/null && ok "Templates deleted"
+  fi
+  if pkg_installed "$DEB_PACKAGE"; then
+    sudo_note "apt install libfprint-2-2 libfprint-2-tod1 (removes $DEB_PACKAGE)"
+    sudo apt-get install -y libfprint-2-2 libfprint-2-tod1 "${DEB_PACKAGE}-"
+    sudo systemctl daemon-reload; sudo systemctl restart fprintd.service || true
+    ok "Stock Ubuntu libfprint restored"
+  fi
+  if sudo test -e "$HOST_PSK" && confirm "Delete the host pairing key ($HOST_PSK)?" n; then
+    sudo rm -f -- "$HOST_PSK"; ok "Pairing key deleted (re-install will pair again)"
+  fi
+  if [[ -d $STATE_DIR ]] && confirm "Delete build files in $STATE_DIR?" y; then
+    rm -rf -- "$STATE_DIR"; ok "Build files deleted"
+  fi
+  ok "Uninstall complete"
+}
+
+usage() {
+  cat <<EOF
+fingerprint-setup $TOOL_VERSION — fingerprint unlock for Goodix $USB_ID on Ubuntu
+
+  fingerprint-setup            Guided install (safe to re-run; resumes)
+  fingerprint-setup gui        Open the graphical Fingerprint Setup window
+  fingerprint-setup status     Show what is installed / enrolled
+  fingerprint-setup enroll [FINGER]
+  fingerprint-setup verify     Test a fingerprint
+  fingerprint-setup list       List enrolled fingers
+  fingerprint-setup delete [FINGER|all]
+  fingerprint-setup pam on|off Turn fingerprint auth on/off (password always works)
+  fingerprint-setup uninstall  Restore Ubuntu's stock driver
+
+FINGER: $FINGERS
+EOF
+}
+
+main() {
+  local cmd=${1:-install}; shift || true
+  case "$cmd" in
+    install)        cmd_install ;;
+    gui)            install_self; exec "$GUI_LINK" ;;
+    status)         cmd_status ;;
+    enroll)         require_not_root; enroll_finger "${1:-}" ;;
+    verify)         verify_finger ;;
+    list)           enrolled_fingers ;;
+    delete)         require_not_root; cmd_delete "${1:-}" ;;
+    pam)            require_not_root; cmd_pam "${1:-}" ;;
+    uninstall)      cmd_uninstall ;;
+    -h|--help|help) usage ;;
+    -V|--version)   echo "$TOOL_VERSION" ;;
+    *)              usage; exit 2 ;;
+  esac
+}
+main "$@"
