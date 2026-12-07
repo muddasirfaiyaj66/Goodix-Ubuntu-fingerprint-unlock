@@ -53,11 +53,11 @@ lsusb -d 27c6:5503
 
 ### Option 1: Install `.deb` Package (Recommended)
 
-1. Download `goodix-ubuntu-fingerprint-unlock_1.0.0_all.deb` from the [Releases page](https://github.com/muddasirfaiyaj66/Goodix-Ubuntu-fingerprint-unlock/releases).
-2. Install it and run the guided setup:
+Download the latest `.deb` from the [Releases page](https://github.com/muddasirfaiyaj66/Goodix-Ubuntu-fingerprint-unlock/releases/latest) (or via `curl`), install it, and run setup:
 
 ```bash
-sudo apt install ./goodix-ubuntu-fingerprint-unlock_*_all.deb
+curl -fLO https://github.com/muddasirfaiyaj66/Goodix-Ubuntu-fingerprint-unlock/releases/download/v1.0.0/goodix-ubuntu-fingerprint-unlock_1.0.0_all.deb
+sudo apt install ./goodix-ubuntu-fingerprint-unlock_1.0.0_all.deb
 fingerprint-setup
 ```
 
@@ -114,12 +114,39 @@ Logs and local build state are stored privately in `~/.local/share/fingerprint-s
 
 ---
 
+## Building the `.deb` Locally
+
+```bash
+git clone https://github.com/muddasirfaiyaj66/Goodix-Ubuntu-fingerprint-unlock.git
+cd Goodix-Ubuntu-fingerprint-unlock
+bash packaging/build-deb.sh
+```
+
+The package is written to `dist/goodix-ubuntu-fingerprint-unlock_<version>_all.deb`.
+
+---
+
+## Troubleshooting
+
+- **First login after boot asks for password:** This is normal on Ubuntu — your login password is needed once per boot to decrypt the GNOME keyring. Fingerprint works for lock screen, `sudo`, and admin prompts afterwards.
+- **Frequent "Move your finger slightly" during enrollment:** Lift your finger completely between presses and vary the angle/edges slightly so the 40-sample model captures enough distinct ridge features.
+- **Sensor not responding after a failed probe:** Power off the laptop completely (full shutdown, not reboot) and turn it back on to reset the USB sensor state.
+- **Check logs:** `~/.local/share/fingerprint-setup/install.log` and `journalctl -u fprintd -b`.
+
+---
+
 ## Uninstall / Rollback
 
 To completely revert to Ubuntu's default driver and password-only login:
 
 ```bash
 fingerprint-setup uninstall
+```
+
+If installed via `.deb`, you can also remove the package afterwards:
+
+```bash
+sudo apt remove goodix-ubuntu-fingerprint-unlock
 ```
 
 ---
