@@ -277,14 +277,14 @@ def guidance_text(completed: int) -> tuple[str, str]:
     if completed >= TOTAL:
         return "Almost done — lift your finger", "Saving your fingerprint template…"
     if completed < 10:
-        return f"Place your finger ({completed + 1}/{TRAINING})", "Touch naturally with your normal unlock pressure."
+        return f"Place your finger ({completed + 1}/{TRAINING})", "Reach from the keyboard and touch naturally like unlocking."
     if completed < 20:
-        return f"Keep going ({completed + 1}/{TRAINING})", "Shift your finger slightly so we capture the edges."
+        return f"Shift hand slightly ({completed + 1}/{TRAINING})", "Rest your hand elsewhere, then touch with a slight offset."
     if completed < 30:
-        return f"Adjust pressure ({completed + 1}/{TRAINING})", "Use normal pressure, occasionally slightly lighter or firmer."
+        return f"Vary pressure ({completed + 1}/{TRAINING})", "Normal unlock pressure, occasionally slightly lighter or firmer."
     if completed < 40:
-        return f"Tilt slightly ({completed + 1}/{TRAINING})", "Slightly vary your finger angle while keeping the pad centered."
-    return f"Final check ({completed - TRAINING + 1}/{CHECKS})", "Use your everyday unlock motion."
+        return f"Vary angle ({completed + 1}/{TRAINING})", "Keep the pad centered, occasionally tilt your wrist slightly."
+    return f"Final check ({completed - TRAINING + 1}/{CHECKS})", "Reach naturally and touch just like unlocking your screen."
 
 
 def check_pam_enabled() -> bool:
@@ -348,6 +348,11 @@ class FingerprintWindow(Gtk.ApplicationWindow):
         refresh_btn.set_tooltip_text("Refresh status")
         refresh_btn.connect("clicked", lambda *_: self._refresh_all())
         header.pack_end(refresh_btn)
+
+        reset_btn = Gtk.Button(label="Reset Sensor")
+        reset_btn.set_tooltip_text("Restart fprintd if the sensor stops responding after sleep")
+        reset_btn.connect("clicked", self._on_reset_sensor)
+        header.pack_end(reset_btn)
         self.set_titlebar(header)
 
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
@@ -567,12 +572,29 @@ class FingerprintWindow(Gtk.ApplicationWindow):
         self.verify_btn.set_sensitive(drv_ok and bool(enrolled))
         self.dash_msg.set_text("" if drv_ok else "Driver not active. Run fingerprint-setup in terminal first.")
 
+    def _on_reset_sensor(self, _btn: Gtk.Button) -> None:
+        self._cleanup_device()
+        try:
+            subprocess.run(["pkexec", "systemctl", "restart", "fprintd.service"], check=True)
+            self.dash_msg.set_text("Sensor service restarted.")
+        except (OSError, subprocess.CalledProcessError) as err:
+            self.dash_msg.set_text(f"Could not restart fprintd: {err}")
+        self._refresh_all()
+
     def _on_pam_switch(self, _switch: Gtk.Switch, state: bool) -> bool:
         if self._updating_switch:
             return False
-        flag = "--enable" if state else "--disable"
+        has_goodix = subprocess.run(["test", "-f", "/usr/share/pam-configs/fprintd-goodix"]).returncode == 0
+        if state:
+            cmd = (
+                ["pkexec", "pam-auth-update", "--package", "--disable", "fprintd", "--enable", "fprintd-goodix"]
+                if has_goodix
+                else ["pkexec", "pam-auth-update", "--package", "--enable", "fprintd"]
+            )
+        else:
+            cmd = ["pkexec", "pam-auth-update", "--package", "--disable", "fprintd", "fprintd-goodix"]
         try:
-            subprocess.run(["pkexec", "pam-auth-update", "--package", flag, "fprintd"], check=True)
+            subprocess.run(cmd, check=True)
         except (OSError, subprocess.CalledProcessError) as err:
             self.dash_msg.set_text(f"Could not update PAM: {err}")
         self._refresh_all()
@@ -763,8 +785,9 @@ class FingerprintWindow(Gtk.ApplicationWindow):
             return False
         rem = self.not_before - time.monotonic()
         if rem > 0.05:
+            self.prompt_sub.set_text(f"Keep your finger off the sensor… ready in {rem:.1f}s")
             if not self.wait_timer_id:
-                self.wait_timer_id = GLib.timeout_add(200, self._update_enroll_prompt)
+                self.wait_timer_id = GLib.timeout_add(150, self._update_enroll_prompt)
             return True
         self.wait_timer_id = 0
         needed = self.device.get_cached_property("finger-needed")
@@ -814,32 +837,32 @@ class FingerprintWindow(Gtk.ApplicationWindow):
             self._update_stage_pills()
 
             if not done:
-                pause = 6.0 if self.completed in (10, 20, 30, 40) else 1.8
+                pause = 6.0 if self.completed in (10, 20, 30, 40) else 2.5
                 self.not_before = time.monotonic() + pause
                 if self.completed in (10, 20, 30, 40):
                     self._set_hero(
                         "wait",
                         "Rest Your Hand",
-                        f"Group complete — wait {int(pause)}s before continuing.",
+                        f"Group complete — keep your finger off ({pause:.1f}s)…",
                         prog=frac,
                         pulse=True,
                     )
                 else:
                     self._set_hero(
                         "wait",
-                        "Lift Your Finger",
-                        "Captured! Waiting for next scan…",
+                        "Lift Your Hand Away",
+                        f"Captured! Ready in {pause:.1f}s…",
                         prog=frac,
                         pulse=True,
                     )
                 self._update_enroll_prompt()
         elif not done:
-            self.not_before = time.monotonic() + 1.4
+            self.not_before = time.monotonic() + 2.5
             frac = min(1.0, self.completed / TOTAL)
             self._set_hero(
                 "retry",
-                "Move Your Finger Slightly",
-                "Lift and touch a slightly different part of your fingertip.",
+                "Lift & Shift Slightly",
+                "Keep your finger off the sensor… ready in 2.5s",
                 prog=frac,
                 pulse=True,
             )

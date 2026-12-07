@@ -18,7 +18,7 @@ umask 077
 # ----------------------------------------------------------------------------
 # Pinned inputs (change only after reviewing the new upstream code)
 # ----------------------------------------------------------------------------
-readonly TOOL_VERSION="1.0.0"
+readonly TOOL_VERSION="1.1.0"
 readonly DRIVER_REPO="https://github.com/RubarMo/goodix-5503-10062-linux.git"
 readonly DRIVER_COMMIT="7cbb3b5be50c92778fe7bb72505fede417274a9f"
 readonly DEB_PACKAGE="libfprint-goodix5503"
@@ -264,12 +264,45 @@ EOF
 }
 
 enable_pam() {
-  if pam_enabled; then ok "Fingerprint authentication already enabled in PAM"; return; fi
-  info "Enabling Ubuntu's 'Fingerprint authentication' profile (lock screen, login, sudo, admin prompts)."
-  info "Your password keeps working: after a failed/timeout scan you are asked for it."
-  sudo_note "pam-auth-update --enable fprintd"
-  sudo pam-auth-update --package --enable fprintd
-  pam_enabled && ok "Fingerprint authentication enabled" || die "Could not enable the PAM profile."
+  local profile="/usr/share/pam-configs/fprintd-goodix"
+  if [[ ! -f $profile ]] || ! grep -q 'max-tries=5' /etc/pam.d/common-auth 2>/dev/null; then
+    info "Configuring Ubuntu PAM fingerprint profile (5 retries, 20s timeout; password always works)."
+    sudo_note "install $profile + pam-auth-update"
+    sudo tee "$profile" >/dev/null <<'EOF'
+Name: Goodix Fingerprint authentication (5 tries)
+Default: no
+Priority: 265
+Conflicts: fprint
+Auth-Type: Primary
+Auth:
+	[success=end default=ignore]	pam_fprintd.so max-tries=5 timeout=20
+EOF
+    sudo pam-auth-update --package --disable fprintd --enable fprintd-goodix
+  fi
+  pam_enabled && ok "Fingerprint authentication enabled (5 retries, 20s timeout)" || die "Could not enable the PAM profile."
+}
+
+enable_warmup() {
+  if [[ -f /usr/lib/systemd/user/goodix-warmup.service ]]; then
+    if ! systemctl --user is-enabled --quiet goodix-warmup.service 2>/dev/null; then
+      systemctl --user enable goodix-warmup.service >/dev/null 2>&1 || true
+    fi
+    systemctl --user start --no-block goodix-warmup.service >/dev/null 2>&1 || true
+    ok "Sensor warm-up service enabled (faster lock-screen wake)"
+  fi
+}
+
+cmd_optimize() {
+  require_not_root
+  printf '%sOptimizing fingerprint unlock%s\n' "$B" "$N"
+  sudo -v || die "sudo is required."
+  enable_pam
+  enable_warmup
+  sudo_note "systemctl restart fprintd.service"
+  sudo systemctl restart fprintd.service
+  sleep 1
+  systemctl --user start --no-block goodix-warmup.service >/dev/null 2>&1 || true
+  ok "Optimization complete — sensor is warming up in the background"
 }
 
 choose_finger() {
@@ -366,7 +399,7 @@ cmd_install() {
   step "Checking sensor firmware";           probe_firmware
   step "Building + installing the driver";   build_and_install_driver
   step "Pairing sensor with this computer";  pair_sensor
-  step "Enabling fingerprint unlock";         enable_pam
+  step "Enabling fingerprint unlock";         enable_pam; enable_warmup
   step "Finishing";                           install_self
   if [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then
     step "Opening Fingerprint Setup GUI"
@@ -404,7 +437,20 @@ cmd_status() {
     no)  warn "Not paired yet" ;;
     *)   info "Pairing: unknown (run 'sudo -v' first to check)" ;;
   esac
-  pam_enabled && ok "Fingerprint auth enabled (PAM)" || warn "Fingerprint auth disabled (PAM)"
+  if pam_enabled; then
+    if grep -q 'max-tries=5' /etc/pam.d/common-auth 2>/dev/null; then
+      ok "Fingerprint auth enabled (PAM, 5 retries)"
+    else
+      warn "Fingerprint auth enabled (PAM, only 1 retry — run 'fingerprint-setup optimize')"
+    fi
+  else
+    warn "Fingerprint auth disabled (PAM)"
+  fi
+  if systemctl --user is-enabled --quiet goodix-warmup.service 2>/dev/null; then
+    ok "Sensor warm-up service enabled"
+  else
+    warn "Sensor warm-up service disabled (run 'fingerprint-setup optimize')"
+  fi
   s=$(enrolled_fingers | tr '\n' ' ')
   [[ -n $s ]] && ok "Enrolled: $s" || warn "No fingers enrolled"
 }
@@ -426,8 +472,8 @@ cmd_delete() {
 cmd_pam() {
   case "${1:-}" in
     on)  enable_pam ;;
-    off) sudo_note "pam-auth-update --disable fprintd"
-         sudo pam-auth-update --package --disable fprintd; ok "Fingerprint authentication disabled (password only)" ;;
+    off) sudo_note "pam-auth-update --disable fprintd fprintd-goodix"
+         sudo pam-auth-update --package --disable fprintd fprintd-goodix; ok "Fingerprint authentication disabled (password only)" ;;
     *)   die "Usage: fingerprint-setup pam on|off" ;;
   esac
 }
@@ -436,7 +482,15 @@ cmd_uninstall() {
   require_not_root
   printf '%sUninstall fingerprint unlock%s\n' "$B" "$N"
   confirm "Disable fingerprint login and restore Ubuntu's stock driver?" n || exit 0
-  if pam_enabled; then sudo pam-auth-update --package --disable fprintd; ok "PAM fingerprint profile disabled"; fi
+  if pam_enabled; then
+    sudo pam-auth-update --package --disable fprintd fprintd-goodix
+    ok "PAM fingerprint profile disabled"
+  fi
+  if [[ -f /usr/share/pam-configs/fprintd-goodix ]]; then
+    sudo rm -f -- /usr/share/pam-configs/fprintd-goodix
+    sudo pam-auth-update --package
+  fi
+  systemctl --user disable goodix-warmup.service >/dev/null 2>&1 || true
   if [[ -n $(enrolled_fingers 2>/dev/null) ]] && confirm "Delete your enrolled fingerprint templates?" y; then
     fprintd-delete "$USER" >/dev/null && ok "Templates deleted"
   fi
@@ -461,6 +515,7 @@ fingerprint-setup $TOOL_VERSION — fingerprint unlock for Goodix $USB_ID on Ubu
 
   fingerprint-setup            Guided install (safe to re-run; resumes)
   fingerprint-setup gui        Open the graphical Fingerprint Setup window
+  fingerprint-setup optimize   Enable 5-retry PAM + background sensor warm-up
   fingerprint-setup status     Show what is installed / enrolled
   fingerprint-setup enroll [FINGER]
   fingerprint-setup verify     Test a fingerprint
@@ -477,6 +532,7 @@ main() {
   local cmd=${1:-install}; shift || true
   case "$cmd" in
     install)        cmd_install ;;
+    optimize)       cmd_optimize ;;
     gui)            install_self
                     local g; g="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/fingerprint-gui"
                     [[ -x $g ]] || g="$GUI_LINK"

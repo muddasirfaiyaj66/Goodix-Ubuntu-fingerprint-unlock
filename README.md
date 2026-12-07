@@ -56,8 +56,8 @@ lsusb -d 27c6:5503
 Download the latest `.deb` from the [Releases page](https://github.com/muddasirfaiyaj66/Goodix-Ubuntu-fingerprint-unlock/releases/latest) (or via `curl`), install it, and run setup:
 
 ```bash
-curl -fLO https://github.com/muddasirfaiyaj66/Goodix-Ubuntu-fingerprint-unlock/releases/download/v1.0.0/goodix-ubuntu-fingerprint-unlock_1.0.0_all.deb
-sudo apt install ./goodix-ubuntu-fingerprint-unlock_1.0.0_all.deb
+curl -fLO https://github.com/muddasirfaiyaj66/Goodix-Ubuntu-fingerprint-unlock/releases/download/v1.1.0/goodix-ubuntu-fingerprint-unlock_1.1.0_all.deb
+sudo apt install ./goodix-ubuntu-fingerprint-unlock_1.1.0_all.deb
 fingerprint-setup
 ```
 
@@ -89,6 +89,7 @@ After installation, `fingerprint-setup` and `fingerprint-gui` are available from
 | :--- | :--- |
 | `fingerprint-gui` | Open the graphical Fingerprint Setup window (or search **Fingerprint Setup** in your app menu) |
 | `fingerprint-setup` | Run or resume the guided setup |
+| `fingerprint-setup optimize` | Enable 5-retry PAM profile (`max-tries=5 timeout=20`) + background sensor warm-up |
 | `fingerprint-setup status` | Show sensor, driver, pairing, PAM, and enrolled finger status |
 | `fingerprint-setup enroll` | Add another fingerprint |
 | `fingerprint-setup verify` | Test fingerprint matching in terminal |
