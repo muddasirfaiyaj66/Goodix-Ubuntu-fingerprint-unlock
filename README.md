@@ -51,6 +51,18 @@ lsusb -d 27c6:5503
 
 ## Quick Start
 
+### Option 1: Install `.deb` Package (Recommended)
+
+1. Download `goodix-ubuntu-fingerprint-unlock_1.0.0_all.deb` from the [Releases page](https://github.com/muddasirfaiyaj66/Goodix-Ubuntu-fingerprint-unlock/releases).
+2. Install it and run the guided setup:
+
+```bash
+sudo apt install ./goodix-ubuntu-fingerprint-unlock_*_all.deb
+fingerprint-setup
+```
+
+### Option 2: Run from Source
+
 ```bash
 git clone https://github.com/muddasirfaiyaj66/Goodix-Ubuntu-fingerprint-unlock.git
 cd Goodix-Ubuntu-fingerprint-unlock

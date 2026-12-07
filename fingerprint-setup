@@ -323,9 +323,13 @@ verify_finger() {
 }
 
 install_self() {
-  mkdir -p "$(dirname "$BIN_LINK")" "$(dirname "$DESKTOP_FILE")"
   local self gui_src
   self=$(readlink -f "${BASH_SOURCE[0]}")
+  if [[ $self == /usr/bin/* ]]; then
+    ok "Installed system-wide: $self"
+    return
+  fi
+  mkdir -p "$(dirname "$BIN_LINK")" "$(dirname "$DESKTOP_FILE")"
   gui_src="$(dirname "$self")/fingerprint-gui"
   if [[ $self != "$(readlink -f "$BIN_LINK" 2>/dev/null)" ]]; then
     install -m 0755 "$self" "$BIN_LINK"
@@ -366,7 +370,9 @@ cmd_install() {
   step "Finishing";                           install_self
   if [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then
     step "Opening Fingerprint Setup GUI"
-    "$GUI_LINK"
+    local g; g="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/fingerprint-gui"
+    [[ -x $g ]] || g="$GUI_LINK"
+    "$g"
     return
   fi
   step "Enrolling your fingerprint"
@@ -471,7 +477,10 @@ main() {
   local cmd=${1:-install}; shift || true
   case "$cmd" in
     install)        cmd_install ;;
-    gui)            install_self; exec "$GUI_LINK" ;;
+    gui)            install_self
+                    local g; g="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/fingerprint-gui"
+                    [[ -x $g ]] || g="$GUI_LINK"
+                    exec "$g" ;;
     status)         cmd_status ;;
     enroll)         require_not_root; enroll_finger "${1:-}" ;;
     verify)         verify_finger ;;
